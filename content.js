@@ -177,37 +177,61 @@ if (!window.__chatgptExportLoaded) {
     return filtered;
   }
 
+  // Project endpoints use opaque cursors, unlike the inbox offset API.
+  // Fail explicitly on an unexpected response or repeated cursor rather than
+  // silently accepting a partial export.
+  async function listCursorPages(path, params, auth) {
+    const items = [];
+    const seenCursors = new Set();
+    let cursor = null;
+    do {
+      checkAbort();
+      const query = new URLSearchParams(params);
+      if (cursor !== null) query.set('cursor', String(cursor));
+      const data = await api(`${path}?${query.toString()}`, auth);
+      const page = data.items ?? data.conversations;
+      if (!Array.isArray(page)) {
+        throw new Error(`Unexpected project listing response — ${path}`);
+      }
+      items.push(...page);
+      const next = data.cursor ?? null;
+      if (next === null || next === '') {
+        if (data.has_more === true || (Number.isFinite(data.total) && items.length < data.total)) {
+          throw new Error(`Project listing ended before all items were returned — ${path}`);
+        }
+        break;
+      }
+      if (typeof next !== 'string' && typeof next !== 'number') {
+        throw new Error(`Invalid project pagination cursor — ${path}`);
+      }
+      const key = String(next);
+      if (seenCursors.has(key)) {
+        throw new Error(`Repeated project pagination cursor — ${path}`);
+      }
+      seenCursors.add(key);
+      cursor = next;
+      await sleep(delayMs);
+    } while (true);
+    return items;
+  }
+
   async function listProjects() {
     const auth = await getAuth();
-    const data = await api('/gizmos/snorlax/sidebar?owned_only=true&conversations_per_gizmo=0&limit=50', auth);
-    return (data.items || []).map((item) => {
+    const items = await listCursorPages('/gizmos/snorlax/sidebar', {
+      owned_only: 'true', conversations_per_gizmo: '0'
+    }, auth);
+    return items.map((item) => {
       const g = item.gizmo?.gizmo || {};
       const display = g.display || {};
       return { id: g.id, name: display.name || 'Untitled', emoji: display.emoji || '', interactions: g.num_interactions || 0 };
-    });
+    }).filter((project) => project.id);
   }
 
   async function listProjectConversations(gizmoId, auth) {
-    try {
-      let offset = 0, total = null;
-      const items = [];
-      while (total === null || offset < total) {
-        checkAbort();
-        const url = `/gizmos/${gizmoId}/conversations?offset=${offset}&limit=${LIMIT}`;
-        const data = await api(url, auth);
-        total = data.total;
-        items.push(...(data.items || data.conversations || []));
-        offset += LIMIT;
-        if (offset < total) await sleep(delayMs);
-      }
-      if (items.length > 0) return items;
-    } catch (e) {
-      if (e.message === 'Cancelled by user') throw e;
-      D('listProjectConversations: gizmo endpoint failed, falling back', e.message);
-    }
-    const sidebar = await api(`/gizmos/snorlax/sidebar?owned_only=true&conversations_per_gizmo=200&limit=50`, auth);
-    const match = (sidebar.items || []).find((item) => item.gizmo?.gizmo?.id === gizmoId);
-    return match?.conversations || [];
+    const items = await listCursorPages(`/gizmos/${encodeURIComponent(gizmoId)}/conversations`, {
+      gizmo: gizmoId, limit: '50'
+    }, auth);
+    return items.map((item) => ({ ...item, gizmo_id: item.gizmo_id || gizmoId }));
   }
 
   async function buildTargetList(filters, auth) {
