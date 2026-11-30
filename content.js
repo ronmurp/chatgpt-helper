@@ -149,32 +149,98 @@ if (!window.__chatgptExportLoaded) {
     return maxItems > 0 ? items.slice(0, maxItems) : items;
   }
 
-  function filterConversations(items, filters) {
+  // Provider timestamps are Unix seconds or ISO date/time strings.
+  function timestampSeconds(value) {
+    if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+    if (typeof value !== 'string' || !value.trim()) return null;
+    if (/^\d+(?:\.\d+)?$/.test(value)) return Number(value);
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? ms / 1000 : null;
+  }
+
+  // The selected dates are UK calendar days, not UTC dates or the machine's timezone.
+  function ukMidnight(date, followingDay = false) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('Invalid date: ' + date);
+    const utc = new Date(date + 'T00:00:00Z');
+    if (!Number.isFinite(utc.getTime()) || utc.toISOString().slice(0, 10) !== date) throw new Error('Invalid date: ' + date);
+    if (followingDay) utc.setUTCDate(utc.getUTCDate() + 1);
+    const target = utc.getTime();
+    const formatter = new Intl.DateTimeFormat('en-GB', {timeZone:'Europe/London',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
+    let guess = target;
+    for (let i = 0; i < 3; i++) {
+      const parts = Object.fromEntries(formatter.formatToParts(new Date(guess)).map(p => [p.type,p.value]));
+      const local = Date.UTC(+parts.year,+parts.month-1,+parts.day,+parts.hour,+parts.minute,+parts.second);
+      if (local === target) return guess / 1000;
+      guess += target - local;
+    }
+    throw new Error('Could not resolve UK midnight: ' + date);
+  }
+
+  function dateWindow(filters) {
+    const from = filters.dateFrom ? ukMidnight(filters.dateFrom) : null;
+    const to = filters.dateTo ? ukMidnight(filters.dateTo, true) : null;
+    if (from !== null && to !== null && from >= to) throw new Error('From date must not be after To date');
+    return {from, to};
+  }
+
+  function filterConversations(items, filters, discovery = {}) {
     let filtered = items;
     if (filters.project && filters.project !== 'all') {
-      if (filters.project === 'inbox') filtered = filtered.filter((c) => !c.gizmo_id);
-      else filtered = filtered.filter((c) => c.gizmo_id === filters.project);
+      if (filters.project === 'inbox') filtered = filtered.filter(c => !c.gizmo_id);
+      else filtered = filtered.filter(c => c.gizmo_id === filters.project);
     }
     if (filters.keyword) {
       const kw = filters.keyword.toLowerCase();
-      filtered = filtered.filter((c) => c.title && c.title.toLowerCase().includes(kw));
+      filtered = filtered.filter(c => c.title && c.title.toLowerCase().includes(kw));
     }
-    if (filters.dateFrom) {
-      const from = new Date(filters.dateFrom).getTime() / 1000;
-      filtered = filtered.filter((c) => {
-        const t = typeof c.create_time === 'string' ? new Date(c.create_time).getTime() / 1000 : c.create_time;
-        return t >= from;
+    const {from, to} = dateWindow(filters);
+    let uncertain = 0;
+    if (from !== null || to !== null) {
+      filtered = filtered.filter(c => {
+        const created = timestampSeconds(c.create_time);
+        const updated = timestampSeconds(c.update_time);
+        // Missing or inconsistent metadata must not exclude a potentially relevant thread.
+        if (created !== null && to !== null && created >= to &&
+            (updated === null || updated >= created)) return false;
+        if (updated !== null && from !== null && updated < from &&
+            (created === null || created <= updated)) return false;
+        if (created === null || updated === null || updated < created) uncertain++;
+        return true;
       });
     }
-    if (filters.dateTo) {
-      const to = new Date(filters.dateTo + 'T23:59:59').getTime() / 1000;
-      filtered = filtered.filter((c) => {
-        const t = typeof c.create_time === 'string' ? new Date(c.create_time).getTime() / 1000 : c.create_time;
-        return t <= to;
-      });
-    }
+    discovery.date_candidates = filtered.length;
+    discovery.uncertain_date_candidates = uncertain;
+    discovery.limit_applied = filters.limit > 0 && filtered.length > filters.limit;
     if (filters.limit > 0) filtered = filtered.slice(0, filters.limit);
+    discovery.selected = filtered.length;
     return filtered;
+  }
+
+  // Retain complete conversation trees. Measure coverage from actual message timestamps.
+  function messageCoverage(conversations, filters = {}) {
+    const {from, to} = dateWindow(filters);
+    let earliest = Infinity, latest = -Infinity, count = 0, missing = 0, inPeriod = 0, userInPeriod = 0, matching = 0;
+    for (const c of conversations) {
+      let matches = false;
+      for (const node of Object.values(c.mapping || {})) {
+        const m = node?.message;
+        if (!m) continue;
+        count++;
+        const t = timestampSeconds(m.create_time);
+        if (t === null) { missing++; continue; }
+        earliest = Math.min(earliest,t); latest = Math.max(latest,t);
+        if ((from === null || t >= from) && (to === null || t < to)) {
+          inPeriod++; matches = true;
+          if (m.author?.role === 'user') userInPeriod++;
+        }
+      }
+      if (matches) matching++;
+    }
+    return { timezone:'Europe/London', earliest_message_at:Number.isFinite(earliest)?new Date(earliest*1000).toISOString():null,
+      latest_message_at:Number.isFinite(latest)?new Date(latest*1000).toISOString():null,
+      message_count:count, missing_message_timestamps:missing, messages_in_requested_period:inPeriod,
+      user_messages_in_requested_period:userInPeriod, conversations_with_messages_in_period:matching,
+      includes_complete_trees:true };
   }
 
   // Project endpoints use opaque cursors, unlike the inbox offset API.
@@ -234,8 +300,11 @@ if (!window.__chatgptExportLoaded) {
     return items.map((item) => ({ ...item, gizmo_id: item.gizmo_id || gizmoId }));
   }
 
-  async function buildTargetList(filters, auth) {
+  async function buildTargetList(filters, auth, discovery = {}) {
     const isProjectFilter = filters.project && filters.project !== 'all' && filters.project !== 'inbox';
+    discovery.scope = isProjectFilter ? 'project endpoint; archive coverage unverified' : 'general conversation endpoint; project coverage unverified';
+    discovery.requested_source = filters.source || null;
+    discovery.limit_requested = filters.limit || 0;
     let all = [];
     if (isProjectFilter) {
       progress('Listing project conversations…', 5);
@@ -261,9 +330,11 @@ if (!window.__chatgptExportLoaded) {
         }
       }
     }
+    discovery.listed = all.length;
     const seen = new Set();
     all = all.filter((c) => (seen.has(c.id) ? false : (seen.add(c.id), true)));
-    return filterConversations(all, filters);
+    discovery.unique_listed = all.length;
+    return filterConversations(all, filters, discovery);
   }
 
   // --- Attachment extraction + fetching ---
@@ -576,7 +647,7 @@ if (!window.__chatgptExportLoaded) {
     }
     if (a.source.kind === 'fresh') {
       const f = a.source.filters || {}, g = b.source.filters || {};
-      const keys = ['project', 'source', 'dateFrom', 'dateTo', 'keyword', 'limit'];
+      const keys = ['project', 'source', 'dateFrom', 'dateTo', 'keyword', 'limit', 'dateMode'];
       for (const k of keys) if ((f[k] ?? null) !== (g[k] ?? null)) return false;
     }
     if (!!a.fetch?.conversations !== !!b.fetch?.conversations) return false;
@@ -591,10 +662,12 @@ if (!window.__chatgptExportLoaded) {
     const kind = config.source.kind;
     if (kind === 'fresh') {
       progress('Building target list from filters…', 5);
-      const filtered = await buildTargetList(config.source.filters || {}, auth);
+      const discovery = {};
+      const filtered = await buildTargetList(config.source.filters || {}, auth, discovery);
       return {
         convIds: filtered.map((c) => c.id),
-        convMeta: Object.fromEntries(filtered.map((c) => [c.id, { title: c.title, _source: c._source }])),
+        convMeta: Object.fromEntries(filtered.map((c) => [c.id, { title: c.title, _source: c._source, gizmo_id: c.gizmo_id || null }])),
+        discovery,
         fileTargets: [],
         sourceConvs: null,
         sourceMeta: null,
@@ -643,6 +716,7 @@ if (!window.__chatgptExportLoaded) {
   // --- Strict Source×Fetch validation (matches popup matrix) ---
   function validateConfig(config) {
     const kind = config.source?.kind;
+    if (kind === 'fresh') dateWindow(config.source.filters || {});
     const wantConv = !!config.fetch?.conversations;
     const wantAtt = !!config.fetch?.attachments;
     if (!['fresh', 'byids', 'file'].includes(kind)) throw new Error(`Invalid source.kind: ${kind}`);
@@ -676,7 +750,7 @@ if (!window.__chatgptExportLoaded) {
       // Resume or fresh checkpoint
       let cp = await loadCheckpoint();
       const resumeable = cp && cp.mode === 'unified' && configMatch(cp.config, config);
-      if (config._resume && resumeable) {
+      if (config._resume && resumeable && (config.source.kind !== 'fresh' || cp.discovery)) {
         cp.paused = false;
         const haveConvs = Object.keys(cp.fetchedConvs || {}).length;
         const haveFiles = Object.keys(cp.fetchedFiles || {}).length;
@@ -684,7 +758,7 @@ if (!window.__chatgptExportLoaded) {
         await saveCheckpoint(cp);
       } else {
         const plan = await buildPlan(config, auth, sourceBundle);
-        if (plan.convIds.length === 0 && plan.fileTargets.length === 0) {
+        if (plan.convIds.length === 0 && plan.fileTargets.length === 0 && config.source.kind !== 'fresh') {
           await clearCheckpoint();
           if (config.source.kind === 'file') await clearStagedSource(config);
           done('Nothing to fetch — empty plan.');
@@ -698,6 +772,7 @@ if (!window.__chatgptExportLoaded) {
           account: auth.accountId,
           convIds: plan.convIds,
           convMeta: plan.convMeta,
+          discovery: plan.discovery || null,
           fileTargets: plan.fileTargets,
           sourceConvs: plan.sourceConvs,
           sourceMeta: plan.sourceMeta,
@@ -724,6 +799,7 @@ if (!window.__chatgptExportLoaded) {
           progress(`[${doneCount + 1}/${cp.convIds.length}] ${id.slice(0, 8)}…`, pct);
           try {
             const data = await api(`/conversation/${id}`, auth);
+            if (!data || typeof data.mapping !== 'object' || data.mapping === null || Array.isArray(data.mapping)) throw new Error('Invalid conversation tree');
             cp.fetchedConvs[id] = data;
 
             // Inline attachment fetch per conv if requested
@@ -914,7 +990,9 @@ if (!window.__chatgptExportLoaded) {
     return {
       exported_at: new Date().toISOString(),
       account: auth?.accountId || cp.account || 'unknown',
-      source: { kind: config.source.kind },
+      source: { kind: config.source.kind, provider: 'ChatGPTBrowser' },
+      discovery: cp.discovery || null,
+      conversation_listing_metadata: cp.convMeta || {},
       filters: config.source.kind === 'fresh' ? (config.source.filters || {}) : null,
       stats: {
         conversations: conversations.length,
@@ -932,6 +1010,19 @@ if (!window.__chatgptExportLoaded) {
   function buildRunManifest(cp, config, folderName, filesList, partial) {
     return {
       manifest_version: MANIFEST_VERSION,
+      provider: 'ChatGPTBrowser',
+      date_selection: 'conversation-overlap-uk-calendar-days-v1',
+      filters: config.source.kind === 'fresh' ? (config.source.filters || {}) : null,
+      discovery: cp.discovery || null,
+      coverage: messageCoverage(Object.values(config.source.kind === 'file' ? (cp.sourceConvs || {}) : (cp.fetchedConvs || {})), config.source.kind === 'fresh' ? (config.source.filters || {}) : {}),
+      conversation_fetch: {
+        planned: (cp.convIds || []).length,
+        fetched: Object.keys(cp.fetchedConvs || {}).length,
+        missing_ids: (cp.convIds || []).filter(id => !cp.fetchedConvs?.[id]),
+        complete_for_plan: !partial && config.source.kind !== 'file' && (cp.convIds || []).every(id => !!cp.fetchedConvs?.[id]),
+        account_history_completeness: 'not verified'
+      },
+      errors: cp.failed || [],
       run_id: cp.runId,
       generated_at: new Date().toISOString(),
       folder: folderName,
@@ -1273,7 +1364,7 @@ if (!window.__chatgptExportLoaded) {
     if (msg.action === 'list-projects') {
       listProjects()
         .then((projects) => sendResponse({ projects }))
-        .catch((e) => { D('list-projects error:', e.message); sendResponse({ projects: [] }); });
+        .catch((e) => { D('list-projects error:', e.message); sendResponse({ error: e.message }); });
       return true;
     }
 
