@@ -317,6 +317,8 @@ function buildConfig() {
   if (kind === 'fresh') {
     cfg.source.filters = {
       project: $('project').value,
+      projectName: $('project').selectedOptions[0]?.textContent?.trim() || null,
+      dateMode: 'overlap-uk-v1',
       source: $('source').value,
       dateFrom: $('date-from').value || null,
       dateTo: $('date-to').value || null,
@@ -593,7 +595,7 @@ chrome.runtime.onMessage.addListener((msg) => {
       const el = $('project');
       const loading = $('project-loading');
       if (chrome.runtime.lastError || !response?.projects) {
-        loading.textContent = 'Could not load projects';
+        loading.textContent = response?.error || 'Could not load projects';
         return;
       }
       for (const p of response.projects) {
