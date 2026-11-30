@@ -69,7 +69,7 @@ Memories export supports JSON, Markdown, and plain text.
 | ------ | ----- | ----- |
 | Project | Conversations | Select a ChatGPT project or inbox |
 | Source | Conversations | Active, archived, or both |
-| Date range | Conversations | Filter by conversation creation date |
+| Date range | Conversations | UK calendar days; select conversations overlapping the period by creation and last update; retain whole trees |
 | Keyword | Conversations | Matches conversation title |
 | Limit | Conversations | Cap the number of conversations processed |
 | Attachments | JSON export only | Include uploaded files and generated images |
@@ -95,3 +95,7 @@ This extension is not affiliated with, endorsed by, or associated with OpenAI. I
 ## License
 
 MIT License — Copyright (c) 2026 Daniel Rudaev @ D1DX
+
+## LogTools26 export workflow
+
+Use Fresh, select a project and UK date range, export all, and choose JSON with attachments disabled. Retain conversations.json and run-manifest.json together in `C:\Proj\MentatLogToolsData\{yyyy}\{yyyy-MM}\ChatGPTBrowser\{project}\{run-folder}`. The browser controls downloads; move the run folder manually. The manifest records filters, project label/ID, listing counts, actual message-date coverage, missing conversation IDs and errors. Successful fetches prove only completion of the selected plan, not completeness of account history. Project endpoint archive coverage is unverified. Threads may contain messages outside the requested dates; import by individual timestamps. Repeated overlapping exports should be deduplicated by the importer. Start a fresh run after upgrading rather than resuming a legacy date-selection checkpoint.
