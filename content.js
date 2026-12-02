@@ -731,6 +731,140 @@ if (!window.__chatgptExportLoaded) {
     if (!config.output?.kind || !['json', 'zip'].includes(config.output.kind)) throw new Error('Invalid output.kind');
   }
 
+  // Multi-project fresh exports: one project in memory/checkpoint at a time.
+  const PROJECT_VOLUME_BYTES = 64 * 1024 * 1024;
+  function projectFolder(project, index) {
+    const name = sanitizeName(project.name || project.id).replace(/^[. ]+|[. ]+$/g, '').slice(0,80) || 'project';
+    return String(index+1).padStart(2,'0') + '-' + name;
+  }
+  async function saveBatch(cp) {
+    cp.lastUpdate = new Date().toISOString();
+    currentCheckpoint = cp;
+    await chrome.storage.local.set({ [CHECKPOINT_KEY]: cp });
+  }
+  async function verifiedJson(obj, filename) {
+    const blob = new Blob([JSON.stringify(obj)], {type:'application/json'});
+    const url = URL.createObjectURL(blob);
+    try {
+      const result = await chrome.runtime.sendMessage({action:'batch-download',url,filename});
+      if (!result?.ok) throw new Error(result?.error || 'No download confirmation');
+      return {filename,bytes:blob.size,download_id:result.id};
+    } finally { URL.revokeObjectURL(url); }
+  }
+  function projectVolumes(doc, maxBytes = PROJECT_VOLUME_BYTES) {
+    const encoder = new TextEncoder();
+    const {conversations, ...header} = doc;
+    const overhead = encoder.encode(JSON.stringify({...header,conversations:[]})).length;
+    const volumes = []; let group = [], bytes = overhead;
+    for (const c of conversations) {
+      const size = encoder.encode(JSON.stringify(c)).length + 1;
+      if (group.length && bytes + size > maxBytes) {
+        volumes.push(group); group = []; bytes = overhead;
+      }
+      group.push(c); bytes += size;
+    }
+    if (group.length || !volumes.length) volumes.push(group);
+    return volumes.map(conversations => ({...header,stats:{...header.stats,conversations:conversations.length},conversations}));
+  }
+  async function writeProjectBatch(cp, active, partial = false) {
+    const folder = cp.folder + '/' + projectFolder(active.project, active.index) + (partial ? '-partial-' + randomHash(4) : '');
+    const cfg = active.config;
+    const doc = buildConversationsDoc(active,cfg,{accountId:cp.account});
+    const volumes = projectVolumes(doc);
+    const files = [];
+    for (let i=0;i<volumes.length;i++) {
+      const name = volumes.length === 1 ? 'conversations.json' : 'conversations-' + String(i+1).padStart(3,'0') + '.json';
+      progress('Downloading ' + active.project.name + ' — ' + name);
+      const result = await verifiedJson(volumes[i],folder+'/'+name);
+      files.push({...result,name});
+    }
+    const manifest = buildRunManifest(active,cfg,folder,['run-manifest.json',...files.map(f=>f.name)],partial);
+    manifest.batch_run_id = cp.runId;
+    manifest.downloads = files;
+    manifest.volume_count = files.length;
+    await verifiedJson(manifest,folder+'/run-manifest.json');
+    return {project:active.project,folder,planned:active.convIds.length,fetched:Object.keys(active.fetchedConvs).length,
+      missing_ids:manifest.conversation_fetch.missing_ids,status:manifest.conversation_fetch.complete_for_plan?'complete':'partial',files:files.map(f=>f.name)};
+  }
+  async function runProjectBatch(config) {
+    try {
+      const projects = config.source.projects;
+      if (!Array.isArray(projects) || !projects.length || new Set(projects.map(p=>p.id)).size !== projects.length ||
+          projects.some(p=>typeof p.id!=='string'||!p.id||p.id==='all'||typeof p.name!=='string')) throw new Error('Select distinct projects');
+      if (!config.fetch.conversations || config.fetch.attachments || config.output.kind !== 'json' || config.output.format !== 'json') throw new Error('Project batches require conversations-only JSON');
+      dateWindow(config.source.filters || {});
+      const auth = await getAuth();
+      let cp = config._resume ? await loadCheckpoint() : null;
+      if (config._resume && (!cp || cp.mode !== 'project-batch')) throw new Error('Batch checkpoint not found');
+      if (cp && cp.account !== auth.accountId) throw new Error('Account changed; resume using original account');
+      if (!cp) cp = {mode:'project-batch',runId:Date.now().toString(),folder:'chatgpt-run-'+timestampForFolder()+'-'+randomHash(4)+'-projects',
+        account:auth.accountId,config:{...config,_resume:false},startedAt:new Date().toISOString(),index:0,results:[],active:null};
+      config = cp.config;
+      cp.paused=false;
+      await saveBatch(cp);
+      while (cp.index < config.source.projects.length) {
+        checkAbort();
+        const project = config.source.projects[cp.index];
+        progress('Project '+(cp.index+1)+'/'+config.source.projects.length+': '+project.name, Math.round(cp.index/config.source.projects.length*90));
+        try {
+          if (!cp.active) {
+            const child = {...config,source:{kind:'fresh',filters:{...config.source.filters,project:project.id,projectName:project.name}}};
+            const plan = await buildPlan(child,auth);
+            cp.active = {...plan,project,index:cp.index,config:child,runId:cp.runId+'-'+cp.index,account:cp.account,
+              fetchedConvs:{},fetchedFiles:{},failed:[],skipped:[],abandoned:[]};
+            await saveBatch(cp);
+          }
+          const a = cp.active;
+          for (const id of a.convIds) {
+            checkAbort();
+            if (a.fetchedConvs[id]) continue;
+            progress(project.name+': '+Object.keys(a.fetchedConvs).length+'/'+a.convIds.length+' fetched');
+            try {
+              const data = await api('/conversation/'+encodeURIComponent(id),auth);
+              if (!data || !data.mapping || typeof data.mapping!=='object' || Array.isArray(data.mapping)) throw new Error('Invalid conversation tree');
+              a.fetchedConvs[id]=data;
+              a.failed=a.failed.filter(x=>x.id!==id);
+            } catch(e) {
+              if (abortRequested || pauseRequested) throw e;
+              a.failed=a.failed.filter(x=>x.id!==id);
+              a.failed.push({id,error:e.message});
+            }
+            checkAbort();
+            await saveBatch(cp);
+            await sleep(delayMs);
+          }
+          checkAbort();
+          // Download failures keep the active project available for Resume.
+          let result;
+          try { result=await writeProjectBatch(cp,a); }
+          catch(e) { throw new Error('Download failed; checkpoint retained: '+e.message); }
+          cp.results.push(result);
+          cp.active=null; cp.index++;
+          await saveBatch(cp);
+        } catch(e) {
+          if (abortRequested || pauseRequested || cp.active) throw e;
+          // Discovery failures have no fetched payload; continue with other projects.
+          cp.results.push({project,status:'failed',error:e.message});
+          cp.index++;
+          await saveBatch(cp);
+        }
+      }
+      checkAbort();
+      const manifest={manifest_version:1,kind:'project-batch',provider:'ChatGPTBrowser',run_id:cp.runId,folder:cp.folder,
+        generated_at:new Date().toISOString(),filters:config.source.filters,projects:cp.results,
+        complete_for_selected_projects:cp.results.every(r=>r.status==='complete'),account_history_completeness:'not verified'};
+      await verifiedJson(manifest,cp.folder+'/run-manifest.json');
+      await clearCheckpoint();
+      done('Batch finished — '+cp.results.filter(r=>r.status==='complete').length+'/'+cp.results.length+' complete; see batch manifest');
+    } catch(e) {
+      if (abortRequested) {await clearCheckpoint(); error('Cancelled by user; existing downloads retained');}
+      else if (pauseRequested) {
+        if(currentCheckpoint?.mode==='project-batch') {currentCheckpoint.paused=true; await saveBatch(currentCheckpoint);}
+        done('Batch paused — Resume to continue; completed downloads retained');
+      } else error(e.message);
+    }
+  }
+
   // --- Unified engine ---
   async function runUnified(config) {
     D('========== runUnified START ==========');
@@ -1299,6 +1433,9 @@ if (!window.__chatgptExportLoaded) {
     if (msg.action === 'get-checkpoint') {
       loadCheckpoint().then((cp) => {
         if (!cp) { sendResponse({ hasCheckpoint: false }); return; }
+        if (cp.mode === 'project-batch') {
+          sendResponse({hasCheckpoint:true,checkpoint:{mode:cp.mode,config:cp.config,paused:cp.paused,lastUpdate:cp.lastUpdate,total:cp.config.source.projects.length,convs:cp.index,files:0}}); return;
+        }
         const isLegacy = cp.mode !== 'unified';
         const convs = Object.keys(cp.fetchedConvs || cp.fetched || {}).length;
         const files = Object.keys(cp.fetchedFiles || {}).length;
@@ -1343,7 +1480,12 @@ if (!window.__chatgptExportLoaded) {
 
     if (msg.action === 'download-partial') {
       if (running) { sendResponse({ ok: false, reason: 'Cannot download partial while a run is active — pause first' }); return; }
-      runDownloadPartial();
+      loadCheckpoint().then(async cp => {
+        if (cp?.mode === 'project-batch') {
+          if (!cp.active) {error('No active project data; completed projects already downloaded');return;}
+          try {await writeProjectBatch(cp,cp.active,true); done('Partial project downloaded; checkpoint retained');} catch(e){error(e.message);}
+        } else runDownloadPartial();
+      });
       sendResponse({ ok: true });
       return;
     }
@@ -1374,7 +1516,8 @@ if (!window.__chatgptExportLoaded) {
       abortRequested = false;
       pauseRequested = false;
       delayMs = DELAY_INITIAL;
-      runUnified(msg.config);
+      if (Array.isArray(msg.config?.source?.projects)) runProjectBatch(msg.config);
+      else runUnified(msg.config);
       sendResponse({ ok: true });
       return;
     }
