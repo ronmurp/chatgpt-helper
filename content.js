@@ -77,6 +77,8 @@ if (!window.__chatgptExportLoaded) {
   }
   async function clearCheckpoint() {
     try {
+      const cp = currentCheckpoint || await loadCheckpoint();
+      if (cp?.mode === 'project-batch') await removeBatchPayload(cp, cp.active, true);
       await chrome.storage.local.remove(CHECKPOINT_KEY);
       currentCheckpoint = null;
     } catch (e) {
@@ -737,10 +739,35 @@ if (!window.__chatgptExportLoaded) {
     const name = sanitizeName(project.name || project.id).replace(/^[. ]+|[. ]+$/g, '').slice(0,80) || 'project';
     return String(index+1).padStart(2,'0') + '-' + name;
   }
+  function batchPayloadKey(cp, active, id) {
+    return 'batch_payload:' + cp.runId + ':' + active.index + ':' + id;
+  }
+  // Store large payloads separately, never send an entire project's JSON
+  // through a single chrome.storage message on every checkpoint update.
   async function saveBatch(cp) {
     cp.lastUpdate = new Date().toISOString();
     currentCheckpoint = cp;
-    await chrome.storage.local.set({ [CHECKPOINT_KEY]: cp });
+    const active = cp.active;
+    const meta = active ? {...active,fetchedConvs:undefined,fetchedIds:Object.keys(active.fetchedConvs || {})} : null;
+    await chrome.storage.local.set({ [CHECKPOINT_KEY]: {...cp,active:meta} });
+  }
+  async function hydrateBatch(cp) {
+    if (!cp?.active || cp.active.fetchedConvs) return cp;
+    const a = cp.active;
+    a.fetchedConvs = {};
+    for (const id of a.fetchedIds || []) {
+      const key = batchPayloadKey(cp,a,id);
+      const row = await chrome.storage.local.get(key);
+      if (row[key]) a.fetchedConvs[id] = row[key];
+    }
+    return cp;
+  }
+  async function removeBatchPayload(cp, active, entireRun = false) {
+    let keys = (active?.convIds || []).map(id=>batchPayloadKey(cp,active,id));
+    if (entireRun && typeof chrome.storage.local.getKeys === 'function') {
+      keys = (await chrome.storage.local.getKeys()).filter(k=>k.startsWith('batch_payload:'+cp.runId+':'));
+    }
+    if (keys.length) await chrome.storage.local.remove(keys);
   }
   async function verifiedJson(obj, filename) {
     const blob = new Blob([JSON.stringify(obj)], {type:'application/json'});
@@ -799,6 +826,7 @@ if (!window.__chatgptExportLoaded) {
       if (cp && cp.account !== auth.accountId) throw new Error('Account changed; resume using original account');
       if (!cp) cp = {mode:'project-batch',runId:Date.now().toString(),folder:'chatgpt-run-'+timestampForFolder()+'-'+randomHash(4)+'-projects',
         account:auth.accountId,config:{...config,_resume:false},startedAt:new Date().toISOString(),index:0,results:[],active:null};
+      await hydrateBatch(cp);
       config = cp.config;
       cp.paused=false;
       await saveBatch(cp);
@@ -819,15 +847,21 @@ if (!window.__chatgptExportLoaded) {
             checkAbort();
             if (a.fetchedConvs[id]) continue;
             progress(project.name+': '+Object.keys(a.fetchedConvs).length+'/'+a.convIds.length+' fetched');
+            let data;
             try {
-              const data = await api('/conversation/'+encodeURIComponent(id),auth);
+              data = await api('/conversation/'+encodeURIComponent(id),auth);
               if (!data || !data.mapping || typeof data.mapping!=='object' || Array.isArray(data.mapping)) throw new Error('Invalid conversation tree');
-              a.fetchedConvs[id]=data;
-              a.failed=a.failed.filter(x=>x.id!==id);
             } catch(e) {
               if (abortRequested || pauseRequested) throw e;
+              data = null;
               a.failed=a.failed.filter(x=>x.id!==id);
               a.failed.push({id,error:e.message});
+            }
+            if (data) {
+              checkAbort();
+              await chrome.storage.local.set({[batchPayloadKey(cp,a,id)]:data});
+              a.fetchedConvs[id]=data;
+              a.failed=a.failed.filter(x=>x.id!==id);
             }
             checkAbort();
             await saveBatch(cp);
@@ -841,8 +875,9 @@ if (!window.__chatgptExportLoaded) {
           cp.results.push(result);
           cp.active=null; cp.index++;
           await saveBatch(cp);
+          try {await removeBatchPayload(cp,a);} catch(e) {D('Batch payload cleanup failed',e.message);}
         } catch(e) {
-          if (abortRequested || pauseRequested || cp.active) throw e;
+          if (abortRequested || pauseRequested || cp.active || cp.results.some(r=>r.project.id===project.id)) throw e;
           // Discovery failures have no fetched payload; continue with other projects.
           cp.results.push({project,status:'failed',error:e.message});
           cp.index++;
@@ -859,8 +894,10 @@ if (!window.__chatgptExportLoaded) {
     } catch(e) {
       if (abortRequested) {await clearCheckpoint(); error('Cancelled by user; existing downloads retained');}
       else if (pauseRequested) {
-        if(currentCheckpoint?.mode==='project-batch') {currentCheckpoint.paused=true; await saveBatch(currentCheckpoint);}
-        done('Batch paused — Resume to continue; completed downloads retained');
+        try {
+          if(currentCheckpoint?.mode==='project-batch') {currentCheckpoint.paused=true; await saveBatch(currentCheckpoint);}
+          done('Batch paused — Resume to continue; completed downloads retained');
+        } catch(e) {error('Pause checkpoint could not be saved: '+e.message);}
       } else error(e.message);
     }
   }
@@ -1483,7 +1520,8 @@ if (!window.__chatgptExportLoaded) {
       loadCheckpoint().then(async cp => {
         if (cp?.mode === 'project-batch') {
           if (!cp.active) {error('No active project data; completed projects already downloaded');return;}
-          try {await writeProjectBatch(cp,cp.active,true); done('Partial project downloaded; checkpoint retained');} catch(e){error(e.message);}
+          running=true;
+          try {await hydrateBatch(cp); await writeProjectBatch(cp,cp.active,true); done('Partial project downloaded; checkpoint retained');} catch(e){error(e.message);}
         } else runDownloadPartial();
       });
       sendResponse({ ok: true });
@@ -1492,7 +1530,7 @@ if (!window.__chatgptExportLoaded) {
 
     if (msg.action === 'abort') {
       abortRequested = true;
-      clearCheckpoint();
+      if (!(running && currentCheckpoint?.mode === 'project-batch')) clearCheckpoint();
       sendResponse({ ok: true });
       return;
     }
