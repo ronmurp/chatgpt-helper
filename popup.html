@@ -292,11 +292,13 @@
         </select>
       </div>
       <div class="field" id="project-field">
-        <label>Project</label>
-        <select id="project">
-          <option value="all">All conversations</option>
-          <option value="inbox">Inbox (no project)</option>
-        </select>
+        <label>Projects</label>
+        <div style="display:flex;gap:8px;margin-bottom:6px">
+          <button type="button" id="projects-all">Select all</button>
+          <button type="button" id="projects-clear">Clear</button>
+        </div>
+        <div id="project" style="max-height:160px;overflow:auto;border:1px solid #888;padding:6px"></div>
+        <div id="projects-count" class="hint">0 selected</div>
         <div id="project-loading" class="hint">Loading projects…</div>
       </div>
       <div class="row">
@@ -313,7 +315,7 @@
         <label for="export-all">All matching conversations</label>
       </div>
       <div class="field hidden" id="limit-field">
-        <label>Max conversations</label>
+        <label>Max conversations per project</label>
         <input type="number" id="limit" value="10" min="1">
       </div>
     </div>
