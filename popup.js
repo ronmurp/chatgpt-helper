@@ -67,11 +67,27 @@ document.querySelectorAll('input[name="output-kind"]').forEach((r) => {
 
 $('fetch-conv').addEventListener('change', updateMatrixHint);
 $('fetch-att').addEventListener('change', updateMatrixHint);
+$('format').addEventListener('change', updateMatrixHint);
 
-$('source').addEventListener('change', () => {
-  const archived = $('source').value === 'archived';
-  $('project-field').classList.toggle('hidden', archived);
-});
+let rememberedProjects = null;
+function selectedProjects() {
+  return Array.from($('project').querySelectorAll('input:checked')).map(e=>({id:e.value,name:e.dataset.name}));
+}
+function projectSelectionChanged() {
+  $('projects-count').textContent = selectedProjects().length + ' selected';
+  updateMatrixHint();
+}
+function addProject(p,checked) {
+  const label=document.createElement('label');
+  label.style.display='flex'; label.style.alignItems='center'; label.style.gap='6px'; label.style.marginBottom='4px';
+  const input=document.createElement('input');
+  input.type='checkbox';input.value=p.id;input.dataset.name=p.name;input.checked=checked;
+  input.addEventListener('change',projectSelectionChanged);
+  label.append(input,document.createTextNode(p.name));$('project').appendChild(label);
+}
+$('projects-all').addEventListener('click',()=>{$('project').querySelectorAll('input').forEach(e=>e.checked=true);projectSelectionChanged();});
+$('projects-clear').addEventListener('click',()=>{$('project').querySelectorAll('input').forEach(e=>e.checked=false);projectSelectionChanged();});
+$('source').addEventListener('change',updateMatrixHint);
 $('export-all').addEventListener('change', () => {
   $('limit-field').classList.toggle('hidden', $('export-all').checked);
 });
@@ -85,6 +101,12 @@ function validateMatrix() {
   if (kind === 'file' && wantConv) return 'File source does not re-fetch conversations — select Attachments only';
   if ((kind === 'fresh' || kind === 'byids') && !wantConv && wantAtt) {
     return 'Fresh/ByIds require Conversations (attachments are extracted from fetched convs)';
+  }
+  if (kind === 'fresh') {
+    const projects=selectedProjects();
+    if (!projects.length) return 'Select at least one project or Inbox';
+    if ($('source').value==='archived' && projects.some(p=>p.id!=='inbox')) return 'Archived-only is supported for Inbox only; project archive coverage is unverified';
+    if (wantAtt || currentOutputKind()!=='json' || $('format').value!=='json') return 'Project selection requires conversations-only JSON';
   }
   if (kind === 'byids') {
     const ids = parseByIdsText($('byids-text').value);
@@ -208,7 +230,11 @@ function renderCheckpointBanner(cp) {
   unified.classList.remove('active');
   legacy.classList.remove('active');
   if (!cp) return;
-  if (cp.mode === 'unified') {
+  if (cp.mode === 'project-batch') {
+    unified.classList.add('active');
+    $('cp-title').textContent = 'Project batch checkpoint';
+    $('cp-summary').textContent = cp.convs+' / '+cp.total+' projects processed';
+  } else if (cp.mode === 'unified') {
     unified.classList.add('active');
     const when = cp.lastUpdate ? new Date(cp.lastUpdate).toLocaleString() : '';
     const label = cp.paused ? 'Paused run' : 'Checkpoint found';
@@ -271,7 +297,7 @@ async function restoreLastConfig() {
     if (cfg.source?.kind === 'fresh' && cfg.source.filters) {
       const f = cfg.source.filters;
       if (f.source) $('source').value = f.source;
-      if (f.project) $('project').value = f.project;
+      rememberedProjects = cfg.source.projects?.map(p=>p.id) || (f.project && f.project!=='all' ? [f.project] : null);
       if (f.dateFrom) $('date-from').value = f.dateFrom;
       if (f.dateTo) $('date-to').value = f.dateTo;
       if (f.keyword) $('keyword').value = f.keyword;
@@ -315,9 +341,9 @@ function buildConfig() {
     tag: $('tag').value.trim() || null,
   };
   if (kind === 'fresh') {
+    cfg.source.projects = selectedProjects();
     cfg.source.filters = {
-      project: $('project').value,
-      projectName: $('project').selectedOptions[0]?.textContent?.trim() || null,
+      dateSelectionScope: 'explicit-projects',
       dateMode: 'overlap-uk-v1',
       source: $('source').value,
       dateFrom: $('date-from').value || null,
@@ -575,6 +601,8 @@ chrome.runtime.onMessage.addListener((msg) => {
     await restoreLastConfig();
     updateMatrixHint();
 
+    addProject({id:'inbox',name:'Inbox (no project)'}, rememberedProjects?.includes('inbox') || false);
+    projectSelectionChanged();
     const tab = await injectAndGetTab();
     if (!tab) { $('project-loading').textContent = 'Open chatgpt.com to load projects'; return; }
 
@@ -598,12 +626,11 @@ chrome.runtime.onMessage.addListener((msg) => {
         loading.textContent = response?.error || 'Could not load projects';
         return;
       }
-      for (const p of response.projects) {
-        const opt = document.createElement('option');
-        opt.value = p.id;
-        opt.textContent = p.name;
-        el.appendChild(opt);
+      el.replaceChildren();
+      for (const p of [{id:'inbox',name:'Inbox (no project)'}, ...response.projects]) {
+        addProject(p, rememberedProjects?.includes(p.id) || false);
       }
+      projectSelectionChanged();
       loading.style.display = 'none';
     });
   } catch {
